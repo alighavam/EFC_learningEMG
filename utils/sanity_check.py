@@ -398,3 +398,299 @@ def plot_chord_average(
     fig, ax = plot_mean_emg_force(avg)
     plt.show()
     return avg, fig, ax
+
+
+# ---------------------------------------------------------------------------
+# Average activity-pattern sanity (chord × channel means + residual cov)
+# ---------------------------------------------------------------------------
+
+EMG_SUFFIXES = [f'f{i}' for i in range(1, 6)] + [f'e{i}' for i in range(1, 6)]
+U_BASELINE_COLS = [f'u_baseline_{s}' for s in EMG_SUFFIXES]
+U_HOLD_COLS = [f'u_hold_{s}' for s in EMG_SUFFIXES]
+CHANNEL_LABELS = list(EMG_SUFFIXES)
+# Per-channel "loudness" reference: single-finger flexion for f*, extension for e*
+# f1←29999, f2←92999, … ; e1←19999, e2←91999, …
+CHANNEL_NORM_CHORDS = {
+    'f1': 29999, 'f2': 92999, 'f3': 99299, 'f4': 99929, 'f5': 99992,
+    'e1': 19999, 'e2': 91999, 'e3': 99199, 'e4': 99919, 'e5': 99991,
+}
+
+
+def _chord_digits(chord_id):
+    '''Five digit codes: 1=extension, 2=flexion, 9=baseline / inactive.'''
+    return [int(d) for d in f'{int(chord_id):05d}']
+
+
+def chord_sort_key(chord_id):
+    '''
+        Row order for chord × channel displays:
+          1. single-finger flexions  (29999, 92999, 99299, 99929, 99992)
+          2. single-finger extensions (19999, 91999, 99199, 99919, 99991)
+          3. multi-finger chords that include ≥1 flexion
+          4. remaining multi-finger / 4-finger chords
+        Within each group, sort by active finger index then chordID.
+    '''
+    digits = _chord_digits(chord_id)
+    active = [(i, d) for i, d in enumerate(digits) if d != 9]
+    n_active = len(active)
+    if n_active == 1:
+        finger_i, dig = active[0]
+        # 0 = flexion (2), 1 = extension (1)
+        flex_ext = 0 if dig == 2 else 1
+        return (0, flex_ext, finger_i, int(chord_id))
+    has_flexion = any(d == 2 for _, d in active)
+    # 1 = multi-finger with flexion(s), 2 = other multi-finger
+    group = 1 if has_flexion else 2
+    return (group, 0, 0, int(chord_id))
+
+
+def sort_chord_ids(chord_ids):
+    '''Unique chordIDs sorted by chord_sort_key.'''
+    return np.array(sorted(np.unique(np.asarray(chord_ids, dtype=int)), key=chord_sort_key))
+
+
+def _load_summary_csv(analysis_path, sn):
+    csv_path = os.path.join(analysis_path, f's{sn}.csv')
+    if not os.path.exists(csv_path):
+        raise FileNotFoundError(f'Missing summary CSV: {csv_path}')
+    return pd.read_csv(csv_path)
+
+
+def _rms(x):
+    x = np.asarray(x, dtype=float)
+    return float(np.sqrt(np.mean(np.square(x))))
+
+
+def _validate_channel_scales(scales, channels, label):
+    if np.any(~np.isfinite(scales)) or np.any(np.abs(scales) < 1e-12):
+        bad = [
+            f'{ch}={v:g}' for ch, v in zip(channels, scales)
+            if (not np.isfinite(v)) or abs(v) < 1e-12
+        ]
+        raise ValueError(f'{label} channel scales invalid / near-zero: ' + ', '.join(bad))
+    return scales
+
+
+def _single_finger_channel_scales(X, chord_ids, channels=CHANNEL_LABELS):
+    '''
+        Per-channel loudness = RMS of that channel on its matched single-finger
+        chord (f* → flexion, e* → extension). RMS (not mean) so signed /
+        baseline-subtracted activations still give a positive magnitude.
+    '''
+    scales = np.ones(len(channels), dtype=float)
+    missing = []
+    for j, ch in enumerate(channels):
+        ref = CHANNEL_NORM_CHORDS[ch]
+        mask = chord_ids == ref
+        if not np.any(mask):
+            missing.append(f'{ch}←{ref}')
+            continue
+        scales[j] = _rms(X[mask, j])
+    if missing:
+        raise ValueError(
+            "normalize_channels='single_finger' needs single-finger reference "
+            f'trials; missing: {", ".join(missing)}'
+        )
+    return _validate_channel_scales(scales, channels, 'single-finger')
+
+
+def _all_chords_channel_scales(X, chord_ids, channels=CHANNEL_LABELS):
+    '''
+        Per-channel loudness = RMS of that channel's chord-mean vector
+        (each chord weighted equally).
+    '''
+    chords = np.unique(chord_ids)
+    mu = np.column_stack([
+        X[chord_ids == c].mean(axis=0) for c in chords
+    ]).T  # n_chords × n_chan
+    scales = np.array([_rms(mu[:, j]) for j in range(mu.shape[1])], dtype=float)
+    return _validate_channel_scales(scales, channels, 'all-chords')
+
+
+def activity_pattern_matrices(
+    analysis_path,
+    sn,
+    day,
+    subtract_baseline=True,
+    normalize_channels='none',
+):
+    '''
+        Build chord-mean activity patterns and trial residuals.
+
+        Activation per channel is either u_hold (subtract_baseline=False) or
+        u_hold − u_baseline (subtract_baseline=True). Only trials with finite
+        values on all EMG summary columns are kept.
+
+        normalize_channels controls per-channel loudness scaling (RMS):
+          'none'          — raw activation
+          'single_finger' — divide by RMS on matched single-finger chord
+                            (f1←29999, e1←19999, …)
+          'all_chords'    — divide by RMS of that channel across chord means
+
+        RMS is used (not the signed mean) so scales stay positive with
+        baseline-subtracted / bipolar activations.
+
+        Chord rows are ordered by chord_sort_key (single-finger flexions,
+        single-finger extensions, multi-finger with flexion, then remaining
+        4-finger chords).
+
+        Returns a dict with:
+          chords, channels, X (N×C), chord_ids (N,), mu (n_chords×C),
+          residuals (N×C), cov (C×C), n_per_chord.
+    '''
+    if normalize_channels not in ('none', 'single_finger', 'all_chords'):
+        raise ValueError(
+            "normalize_channels must be 'none', 'single_finger', or 'all_chords'; "
+            f'got {normalize_channels!r}'
+        )
+
+    df = _load_summary_csv(analysis_path, sn)
+    need = U_HOLD_COLS + (U_BASELINE_COLS if subtract_baseline else [])
+    missing = [c for c in need + ['day', 'chordID'] if c not in df.columns]
+    if missing:
+        raise KeyError(f's{sn}.csv missing columns: {missing}')
+
+    sub = df[df['day'] == day].copy()
+    ok = np.isfinite(sub[need].to_numpy(dtype=float)).all(axis=1)
+    sub = sub.loc[ok]
+    if sub.empty:
+        raise ValueError(f'No valid EMG-summary trials for sn={sn}, day={day}')
+
+    U_hold = sub[U_HOLD_COLS].to_numpy(dtype=float)
+    if subtract_baseline:
+        X = U_hold - sub[U_BASELINE_COLS].to_numpy(dtype=float)
+        activation = 'u_hold - u_baseline'
+    else:
+        X = U_hold
+        activation = 'u_hold'
+
+    chord_ids = sub['chordID'].to_numpy(dtype=int)
+    channel_scales = None
+    if normalize_channels == 'single_finger':
+        channel_scales = _single_finger_channel_scales(X, chord_ids)
+        X = X / channel_scales[np.newaxis, :]
+        activation = activation + ' / RMS(single-finger)'
+    elif normalize_channels == 'all_chords':
+        channel_scales = _all_chords_channel_scales(X, chord_ids)
+        X = X / channel_scales[np.newaxis, :]
+        activation = activation + ' / RMS(all-chords)'
+
+    chords = sort_chord_ids(chord_ids)
+    chord_to_row = {c: i for i, c in enumerate(chords)}
+
+    n_chords, n_chan = len(chords), X.shape[1]
+    mu = np.zeros((n_chords, n_chan), dtype=float)
+    n_per_chord = np.zeros(n_chords, dtype=int)
+    for c in chords:
+        mask = chord_ids == c
+        mu[chord_to_row[c]] = X[mask].mean(axis=0)
+        n_per_chord[chord_to_row[c]] = int(mask.sum())
+
+    # expand mean pattern to each trial, then residual = data − chord mean
+    mu_exp = mu[np.array([chord_to_row[c] for c in chord_ids])]
+    residuals = X - mu_exp
+    # channel × channel residual covariance (unbiased if N>1)
+    n = residuals.shape[0]
+    if n < 2:
+        cov = np.full((n_chan, n_chan), np.nan)
+    else:
+        cov = np.cov(residuals, rowvar=False, ddof=1)
+
+    return {
+        'sn': int(sn),
+        'day': int(day),
+        'subtract_baseline': bool(subtract_baseline),
+        'normalize_channels': normalize_channels,
+        'channel_scales': channel_scales,
+        'activation': activation,
+        'channels': CHANNEL_LABELS,
+        'chords': chords,
+        'n_per_chord': n_per_chord,
+        'X': X,
+        'chord_ids': chord_ids,
+        'mu': mu,
+        'residuals': residuals,
+        'cov': cov,
+        'n_trials': n,
+    }
+
+
+def plot_activity_pattern_sanity(
+    analysis_path,
+    sn,
+    day,
+    subtract_baseline=True,
+    normalize_channels='none',
+    cmap='viridis',
+):
+    '''
+        Plot (1) chord × channel mean activity pattern and
+        (2) channel × channel residual covariance.
+
+        normalize_channels: 'none' | 'single_finger' | 'all_chords' (RMS scales).
+
+        Returns (result_dict, fig).
+    '''
+    result = activity_pattern_matrices(
+        analysis_path,
+        sn=sn,
+        day=day,
+        subtract_baseline=subtract_baseline,
+        normalize_channels=normalize_channels,
+    )
+    mu = result['mu']
+    cov = result['cov']
+    channels = result['channels']
+    chords = result['chords']
+    n_per = result['n_per_chord']
+
+    fig, axes = plt.subplots(1, 2, figsize=(14, 6), dpi=120)
+
+    # --- mean activity pattern ---
+    ax = axes[0]
+    vmax = np.nanmax(np.abs(mu)) if np.isfinite(mu).any() else 1.0
+    if vmax == 0:
+        vmax = 1.0
+    # diverging if baseline-subtracted (can be negative), else sequential
+    if subtract_baseline:
+        im0 = ax.imshow(mu, aspect='auto', cmap=cmap, vmin=-vmax, vmax=vmax)
+    else:
+        im0 = ax.imshow(mu, aspect='auto', cmap=cmap)
+    ax.set_xticks(np.arange(len(channels)))
+    ax.set_xticklabels(channels, rotation=45, ha='right')
+    ax.set_yticks(np.arange(len(chords)))
+    ax.set_yticklabels([f'{c} (n={n})' for c, n in zip(chords, n_per)], fontsize=8)
+    ax.set_xlabel('Channel')
+    ax.set_ylabel('ChordID')
+    ax.set_title(f'Mean activity  |  {result["activation"]}')
+    fig.colorbar(im0, ax=ax, fraction=0.046, pad=0.04)
+
+    # --- residual covariance ---
+    # Always RdBu so 0 is the colormap center (diverging, sign-meaningful).
+    ax = axes[1]
+    cmax = np.nanmax(np.abs(cov)) if np.isfinite(cov).any() else 1.0
+    if cmax == 0:
+        cmax = 1.0
+    im1 = ax.imshow(cov, aspect='equal', cmap='RdBu_r', vmin=-cmax, vmax=cmax)
+    ax.set_xticks(np.arange(len(channels)))
+    ax.set_xticklabels(channels, rotation=45, ha='right')
+    ax.set_yticks(np.arange(len(channels)))
+    ax.set_yticklabels(channels)
+    ax.set_xlabel('Channel')
+    ax.set_ylabel('Channel')
+    ax.set_title('Residual covariance (channels)')
+    fig.colorbar(im1, ax=ax, fraction=0.046, pad=0.04)
+
+    fig.suptitle(
+        f'sn={sn}  day={day}  n_trials={result["n_trials"]}  '
+        f'n_chords={len(chords)}',
+        fontsize=13, fontweight='bold',
+    )
+    fig.tight_layout()
+    plt.show()
+
+    print(
+        f"sn={sn} day={day}: {result['n_trials']} trials, "
+        f"{len(chords)} chords, activation={result['activation']}"
+    )
+    return result, fig
