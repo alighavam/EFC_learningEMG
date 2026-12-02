@@ -78,6 +78,47 @@ def pick_random_trial(analysis_path, sn=None, random_state=None):
     }
 
 
+def pick_trial(analysis_path, sn, BN, TN, day=None):
+    '''
+        Select one EMG trial by sn / BN / TN (and optional day).
+
+        If day is None and multiple matches exist, raises ValueError.
+        Returns a dict with sn, day, BN, TN, chordID, row_emg, row_behav.
+    '''
+    sn, BN, TN = int(sn), int(BN), int(TN)
+    df_emg, df_behav = load_subject(analysis_path, sn)
+    mask = (df_emg['BN'] == BN) & (df_emg['TN'] == TN)
+    if day is not None:
+        mask = mask & (df_emg['day'] == int(day))
+    matches = df_emg.loc[mask]
+    if matches.empty:
+        raise ValueError(
+            f'No EMG trial for sn={sn} BN={BN} TN={TN}'
+            + (f' day={day}' if day is not None else '')
+        )
+    if len(matches) > 1:
+        days = sorted(matches['day'].astype(int).unique())
+        raise ValueError(
+            f'Multiple trials for sn={sn} BN={BN} TN={TN}; '
+            f'set day= to one of {days}'
+        )
+    row_emg = matches.iloc[0]
+    day = int(row_emg['day'])
+    row_behav = _match_behav(df_behav, day, BN, TN)
+    if row_behav is None:
+        raise ValueError(f'No behaviour match for sn={sn} day={day} BN={BN} TN={TN}')
+
+    return {
+        'sn': sn,
+        'day': day,
+        'BN': BN,
+        'TN': TN,
+        'chordID': int(row_emg['chordID']),
+        'row_emg': row_emg,
+        'row_behav': row_behav,
+    }
+
+
 def _scale_forces_for_overlay(emg, forces):
     '''Scale/shift forces so they sit clearly above EMG on a shared y-axis.'''
     emg_peak = np.nanpercentile(np.abs(emg), 99)
@@ -193,6 +234,20 @@ def plot_trial_emg_force(row_emg, row_behav, sn=None, fs_emg=FS_EMG, ax=None):
 def plot_random_trial(analysis_path, sn=None, fs_emg=FS_EMG, random_state=None):
     '''Pick a random trial and plot EMG + force overlay.'''
     trial = pick_random_trial(analysis_path, sn=sn, random_state=random_state)
+    print(
+        f"Selected sn={trial['sn']}  day={trial['day']}  BN={trial['BN']}  "
+        f"TN={trial['TN']}  chordID={trial['chordID']}"
+    )
+    fig, ax = plot_trial_emg_force(
+        trial['row_emg'], trial['row_behav'], sn=trial['sn'], fs_emg=fs_emg
+    )
+    plt.show()
+    return trial, fig, ax
+
+
+def plot_trial(analysis_path, sn, BN, TN, day=None, fs_emg=FS_EMG):
+    '''Plot a fixed trial selected by sn / BN / TN (optional day).'''
+    trial = pick_trial(analysis_path, sn=sn, BN=BN, TN=TN, day=day)
     print(
         f"Selected sn={trial['sn']}  day={trial['day']}  BN={trial['BN']}  "
         f"TN={trial['TN']}  chordID={trial['chordID']}"
@@ -535,8 +590,8 @@ def activity_pattern_matrices(
         4-finger chords).
 
         Returns a dict with:
-          chords, channels, X (N×C), chord_ids (N,), mu (n_chords×C),
-          residuals (N×C), cov (C×C), n_per_chord.
+          chords, channels, X (N×C), chord_ids (N,), BN (N,), TN (N,),
+          mu (n_chords×C), residuals (N×C), cov (C×C), n_per_chord.
     '''
     if normalize_channels not in ('none', 'single_finger', 'all_chords'):
         raise ValueError(
@@ -565,6 +620,8 @@ def activity_pattern_matrices(
         activation = 'u_hold'
 
     chord_ids = sub['chordID'].to_numpy(dtype=int)
+    BN = sub['BN'].to_numpy(dtype=int)
+    TN = sub['TN'].to_numpy(dtype=int)
     channel_scales = None
     if normalize_channels == 'single_finger':
         channel_scales = _single_finger_channel_scales(X, chord_ids)
@@ -608,6 +665,8 @@ def activity_pattern_matrices(
         'n_per_chord': n_per_chord,
         'X': X,
         'chord_ids': chord_ids,
+        'BN': BN,
+        'TN': TN,
         'mu': mu,
         'residuals': residuals,
         'cov': cov,

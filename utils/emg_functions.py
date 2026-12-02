@@ -6,6 +6,7 @@ from scipy import signal
 def preprocess_emg_run(fpath, channels, fs_emg=2148.1481, fs_trigger=2222.2222,
                        riseThresh=0.6, fallThresh=0.4, min_width_ms=20,
                        notch_freq=60.0, notch_Q=10.0, notch_harmonics=True,
+                       notch_max_harmonic=3, notch_harmonic_bw=3.0,
                        bp_low=20, bp_high=500, bp_order=4,
                        lp_cutoff=30, lp_order=4, debug=0):
     '''
@@ -30,12 +31,18 @@ def preprocess_emg_run(fpath, channels, fs_emg=2148.1481, fs_trigger=2222.2222,
 
         notch_freq: Line-noise fundamental (Hz). Default 60.
 
-        notch_Q: Quality factor for each notch (higher = narrower). Default 10
-        (wider / more aggressive; Q=30 left measurable 60 Hz residual on
-        heavily contaminated channels such as flx_D4).
+        notch_Q: Quality factor for the fundamental only (higher = narrower).
+        Default 10 (≈6 Hz wide at 60 Hz; Q=30 left measurable 60 Hz residual
+        on heavily contaminated channels such as flx_D4).
 
-        notch_harmonics: If True, also notch k*notch_freq for k=2,3,... while
-        the harmonic is below bp_high and Nyquist. Default True.
+        notch_harmonics: If True, also notch k*notch_freq for k=2..max_harmonic.
+        Default True.
+
+        notch_max_harmonic: Highest harmonic index to notch (inclusive).
+        Default 3 → 60/120/180 Hz only.
+
+        notch_harmonic_bw: Fixed bandwidth (Hz) for harmonic notches
+        (Q_k = f_k / bw). Default 3.0. Fundamental still uses notch_Q.
 
         bp_low, bp_high, bp_order: Bandpass filter params.
 
@@ -86,6 +93,7 @@ def preprocess_emg_run(fpath, channels, fs_emg=2148.1481, fs_trigger=2222.2222,
     emg_full = notch_filter_emg(
         emg_full, fs_emg,
         freq=notch_freq, Q=notch_Q, harmonics=notch_harmonics,
+        max_harmonic=notch_max_harmonic, harmonic_bw=notch_harmonic_bw,
         fmax=bp_high, debug=debug,
     )
     emg_full = bandpass_filter_emg(
@@ -345,10 +353,11 @@ def downsample_emg(emg, fs, target_fs=1000, debug=0):
 
     return emg_resampled, target_fs
 
-def _notch_freqs(freq, fs, harmonics=True, fmax=None):
+def _notch_freqs(freq, fs, harmonics=True, fmax=None, max_harmonic=None):
     '''
         Line-noise notch centers: fundamental, optionally harmonics k*freq,
         kept strictly below Nyquist and optional fmax (e.g. bandpass high cut).
+        max_harmonic caps the harmonic index (e.g. 3 → 60/120/180 for freq=60).
     '''
     freq = float(freq)
     if freq <= 0:
@@ -362,6 +371,8 @@ def _notch_freqs(freq, fs, harmonics=True, fmax=None):
     freqs = []
     k = 1
     while True:
+        if max_harmonic is not None and k > int(max_harmonic):
+            break
         f = freq * k
         if f >= limit:
             break
@@ -372,11 +383,13 @@ def _notch_freqs(freq, fs, harmonics=True, fmax=None):
     return freqs
 
 
-def notch_filter_emg(emg, fs, freq=60.0, Q=10.0, harmonics=True, fmax=None, debug=0):
+def notch_filter_emg(emg, fs, freq=60.0, Q=10.0, harmonics=True, fmax=None,
+                     max_harmonic=3, harmonic_bw=3.0, debug=0):
     '''
         Description: Zero-phase IIR notch filter for an EMG matrix (samples x
         channels). Removes line noise at `freq` and, optionally, its harmonics
-        below Nyquist / `fmax`.
+        below Nyquist / `fmax` / `max_harmonic`. Aggressive (wide) notch only
+        at the fundamental; harmonics use a fixed narrow bandwidth.
 
         <inputs>
         emg: (N, C) array — samples x channels (full run or trial).
@@ -385,13 +398,19 @@ def notch_filter_emg(emg, fs, freq=60.0, Q=10.0, harmonics=True, fmax=None, debu
 
         freq: Fundamental notch frequency in Hz. Default 60.
 
-        Q: Quality factor (center / bandwidth). Default 10 (≈6 Hz width at
-        60 Hz). Lower Q = wider / more aggressive attenuation.
+        Q: Quality factor for the fundamental only (center / bandwidth).
+        Default 10 (≈6 Hz width at 60 Hz). Lower Q = wider / more aggressive.
 
         harmonics: If True, also notch 2*freq, 3*freq, ... Default True.
 
         fmax: Optional upper bound on notch centers (Hz), e.g. bandpass high
         cutoff so harmonics outside the keep-band are skipped.
+
+        max_harmonic: Highest harmonic index to notch (inclusive). Default 3
+        (60/120/180 Hz for freq=60). Ignored when harmonics=False.
+
+        harmonic_bw: Bandwidth (Hz) for each harmonic notch; Q_k = f_k / bw.
+        Default 3.0. Does not apply to the fundamental.
 
         debug: If 1, plot original vs notched for channel 0 and print centers.
 
@@ -403,22 +422,36 @@ def notch_filter_emg(emg, fs, freq=60.0, Q=10.0, harmonics=True, fmax=None, debu
         raise ValueError("emg must be a 2D array of shape (samples, channels).")
     if Q <= 0:
         raise ValueError(f"notch Q must be > 0, got {Q}.")
+    if harmonic_bw is not None and harmonic_bw <= 0:
+        raise ValueError(f"harmonic_bw must be > 0, got {harmonic_bw}.")
 
-    freqs = _notch_freqs(freq, fs, harmonics=harmonics, fmax=fmax)
+    freqs = _notch_freqs(
+        freq, fs, harmonics=harmonics, fmax=fmax, max_harmonic=max_harmonic,
+    )
     if not freqs:
         raise ValueError(
-            f"No valid notch frequencies for freq={freq}, fs={fs}, fmax={fmax}."
+            f"No valid notch frequencies for freq={freq}, fs={fs}, "
+            f"fmax={fmax}, max_harmonic={max_harmonic}."
         )
 
     emg_filtered = emg.copy()
+    q_used = []
     for f0 in freqs:
-        b, a = signal.iirnotch(f0, Q, fs=fs)
+        if abs(f0 - float(freq)) < 1e-9:
+            q = float(Q)
+        else:
+            q = float(f0) / float(harmonic_bw)
+        q_used.append(q)
+        b, a = signal.iirnotch(f0, q, fs=fs)
         sos = signal.tf2sos(b, a)
         emg_filtered = signal.sosfiltfilt(sos, emg_filtered, axis=0)
 
     if debug:
         print("Notch centers (Hz): {}".format(
-            ", ".join(f"{f:.1f}" for f in freqs)))
+            ", ".join(
+                f"{f:.1f} (Q={q:.1f}, BW={f/q:.2f} Hz)"
+                for f, q in zip(freqs, q_used)
+            )))
         sig = emg[:, 0]
         sig_filtered = emg_filtered[:, 0]
         t = np.linspace(0, len(sig) / fs, len(sig), endpoint=False)
